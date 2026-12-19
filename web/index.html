@@ -1,0 +1,120 @@
+<!--
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+-->
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'">
+<title>ES DSL Profiler · 慢查询分析</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f9;color:#18283c;font:14px/1.6 system-ui,sans-serif}
+main,header>div{max-width:1260px;margin:auto;padding:0 4%}
+header{background:#14263a;color:white}
+header>div,.line,.controls,.tabs{display:flex;align-items:center;gap:12px}
+header>div{height:66px}
+header strong{font-size:20px;letter-spacing:-.6px}
+header small{margin-left:auto;color:#bcd1de}
+svg{width:30px}
+h1{font-size:26px;margin:0}
+h2{font-size:16px;margin:0}
+h3{font-size:14px;margin:22px 0 8px}
+small,.muted,footer{color:#617185;font-size:13px}
+button,select{font:inherit;color:inherit;background:white;cursor:pointer;border:1px solid #d6dfe8;border-radius:7px;padding:8px 14px}
+button:hover,select:hover{background:#edf4f6}
+.primary{background:#00776f;color:white;border-color:transparent;font-weight:600}
+.primary:hover{background:#006059}
+.controls{margin:26px 0 18px;flex-wrap:wrap}
+.spacer{flex:1}
+.grid,.metrics,.inputs{display:grid;gap:18px;grid-template-columns: minmax(0,1.35fr) minmax(0,1fr);align-items:start}
+.metrics{grid-template-columns:repeat(3,1fr);margin-bottom:20px}
+section,article,dialog{background:white;border:1px solid #dce3ec;border-radius:12px;overflow:hidden}
+article{padding:15px 20px}
+article b{font-size:24px;display:block;font-variant-numeric:tabular-nums}
+#hot{color:#bf531c}
+.tabs{padding:15px 18px;flex-wrap:wrap}
+.tabs button{font-size:13px;padding:5px 10px;border:0}
+.active{background:#e2f3f0;color:#006b64;font-weight:600}
+#list{max-height:620px;overflow:auto}
+.row{display:block;width:100%;text-align:left;padding:13px 20px;border:0;border-top:1px solid #e7ecf1;border-radius:0}
+.row[aria-pressed=true]{background:#eff9f8;box-shadow:inset 3px 0 #00897d}
+.row small,.ellipsis{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.line b:last-child{margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.track{height:6px;background:#e7edf2;border-radius:5px;margin-top:8px}
+.track div{height:100%;background:#369c94;border-radius:5px}
+.track .peak{background:#e37a41}
+#detail{padding:21px;overflow-wrap:anywhere}
+#detail h2{font-size:20px;margin:5px 0}
+.note{padding:12px 15px;background:#edf7f5;color:#185852;border-radius:7px;margin:14px 0}
+.part{margin:13px 0}
+pre,textarea{font:13px/1.6 ui-monospace,monospace}
+pre{background:#162b40;color:#d0efe9;padding:14px;overflow:auto;border-radius:8px;max-height:260px}
+footer{padding:18px 0 36px}
+dialog{width:min(1050px,95vw);padding:24px;overflow:auto}
+dialog::backdrop{background:#112337aa}
+.inputs{grid-template-columns:1fr 1fr}
+textarea{width:100%;height:48vh;border:1px solid #ccd6df;border-radius:6px;padding:12px;resize:vertical}
+#error{color:#ab3714}
+@media(max-width:800px){.grid,.inputs{grid-template-columns:1fr}.metrics{gap:5px}article{padding:10px}article b{font-size:16px}#list{max-height:330px}textarea{height:24vh}.controls{gap:6px}header small{font-size:11px}}
+
+fieldset{border:0;margin:16px 0 0;padding:0;min-width:0}
+input,#auth{display:block;width:100%;border-radius:6px;border:1px solid #ccd6df;font:inherit;padding:9px;margin:5px 0 12px;background:white}
+#dsl{display:block;margin-top:5px;background:#14263a;color:#caf5e4;min-height:260px}
+#overview{padding:18px 20px;margin-bottom:18px}
+#overview:empty{display:none}
+#overview button{padding:5px 10px;font-size:13px;margin:4px 7px 0 0}
+.stack{display:flex;gap:2px;height:16px;overflow:hidden;border-radius:5px;margin:14px 0 8px}
+#status{color:#00776f;overflow-wrap:anywhere}
+button:disabled{opacity:.6;cursor:wait}
+#filter{max-width:240px}
+#source{overflow-wrap:anywhere}
+
+.groups{max-height:375px;overflow:auto;margin:12px 0;font-variant-numeric:tabular-nums}
+.groupLine{display:grid;grid-template-columns:minmax(0,1fr) 12% 21% 12%;align-items:center;text-align:right;border-bottom:1px solid #e9edf2;padding:9px 6px}
+.groupLine:first-child>:first-child{text-align:left;overflow-wrap:anywhere;padding-left:8px}
+summary{cursor:pointer}
+summary:hover,.groupContent{background:#f3f8f9}
+.groupContent{padding:12px;overflow-wrap:anywhere}
+.groupContent code{display:block;max-height:115px;overflow:auto}
+#overview .groupContent button{max-width:100%;text-align:left}
+.groups>.muted{position:sticky;top:0;background:white}
+@media(max-width:650px){.groupLine{font-size:12px;grid-template-columns:minmax(0,1fr) 16% 25% 13%}}
+</style>
+<header><div><svg viewBox="0 0 32 32" fill="none" stroke="#54dfc4" stroke-width="3" stroke-linecap="round"><circle cx="13" cy="13" r="10"/><path d="M21 21L29 29M9 15V13M13 15V8M17 15V11"/></svg><strong>ES DSL Profiler</strong><small>Elasticsearch  /  查询诊断</small></div></header>
+<main>
+<div class="controls"><h1>慢查询分析</h1><span id="source" class="muted"></span><div class="spacer"></div><select id="filter" aria-label="选择分片"></select><button id="import">打开分析</button><input id="file" type="file" accept=".json" style="display:none"><button id="save">保存分析</button><button class="primary" id="open">连接集群并查询</button></div>
+<p role="alert" id="fileError"></p><div class="metrics">
+<article><small>请求耗时 · took</small><b id="took"></b></article>
+<article><small>当前计时节点</small><b id="count"></b></article>
+<article><small>最高估算自身耗时</small><b id="hot"></b></article>
+</div>
+<section id="overview"></section><div class="grid">
+<section><div class="tabs"><h2>执行节点</h2><div class="spacer"></div><button id="rank">自身耗时排行</button><button id="tree">执行树 · 含子节点</button></div><div id="list"></div></section>
+<section id="detail"></section>
+</div>
+<footer>自身耗时估算为节点总耗时减去直接子节点耗时，负值显示为未知。条形按当前视图最大值缩放。分片可并行，收集器与查询等计时可能重叠，不能相加推算 took。Profile 会增加开销，且未覆盖排队、网络和协调节点合并等时间。</footer>
+</main>
+<dialog id="editor"><div class="line"><h2>执行查询分析</h2><div class="spacer"></div><button id="close">关闭</button></div>
+<fieldset id="fields">
+<div class="inputs">
+<div><label>Elasticsearch 地址<input id="address" value="http://127.0.0.1:9200" spellcheck="false"></label>
+<p id="protocol" class="muted" aria-live="polite"></p>
+<label>认证方式<select id="auth"><option value="none">无需认证</option><option value="basic">用户名与密码</option><option value="key">API Key</option></select></label>
+<label id="userLabel" hidden>用户名<input id="username" autocomplete="off"></label>
+<label id="secretLabel" hidden><span id="secretTitle"></span><input type="password" id="secret" autocomplete="off"></label>
+<button id="test">测试连接</button><p id="status" role="status"></p>
+<label>索引、别名或索引模式<input id="index" placeholder="例如 logs-*" spellcheck="false"></label>
+<small>查询只发送给指定的 ES。凭据不写入磁盘。Profile 会增加集群负载，请适当限制查询范围。</small></div>
+<label>搜索 DSL · JSON 请求体<textarea id="dsl" spellcheck="false"></textarea><small>自动加入 profile: true，保留原有查询参数。</small></label>
+</div></fieldset>
+<p id="error" role="alert"></p>
+<div class="line"><button id="clear">清空 DSL</button><div class="spacer"></div><button class="primary" id="run">执行并分析</button></div></dialog>
+<script src="profile.js"></script>
+<script src="app.js"></script>
+</html>
