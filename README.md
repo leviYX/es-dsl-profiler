@@ -15,6 +15,75 @@ go build -o es-dsl-profiler .
 
 服务向指定 ES 发送一次 POST /{index}/_search，强制开启 profile，使用 filter_path 过滤文档内容。请求上限 4 MiB，ES 响应上限 32 MiB，客户端超时 90 秒。应用只监听本机，不保存连接凭据。Chrome 等浏览器可能提供自己的密码保存功能。避免将服务暴露到公网。Profile 有额外开销，建议先限定索引和时间范围。
 
+## 从 Mac 部署到 Linux
+
+macOS 编译出的 Mach-O 文件无法在 Linux 上运行，即使两台机器都用 ARM 芯片。请上传与服务器架构对应的 Linux ELF 文件。网页已打包进程序，服务器无需安装 Go 或 Node.js。
+
+### 1. 在 Linux 服务器确认架构
+
+```sh
+uname -m
+```
+
+| 输出 | 服务器架构 | 应上传的文件 |
+| --- | --- | --- |
+| `x86_64` | Intel 或 AMD 64 位 | `dist/linux-amd64/es-dsl-profiler` |
+| `aarch64` | ARM 64 位 | `dist/linux-arm64/es-dsl-profiler` |
+
+### 2. 在 Mac 上交叉编译并上传
+
+在项目根目录使用 Go 1.23 或更高版本执行。已有对应的 Linux 文件时可跳过编译。
+
+```sh
+mkdir -p dist/linux-amd64 dist/linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/linux-amd64/es-dsl-profiler .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/linux-arm64/es-dsl-profiler .
+file dist/linux-*/es-dsl-profiler
+```
+
+将下方的 `user@server` 替换为 SSH 用户名和服务器地址。ARM 服务器请将 `linux-amd64` 改为 `linux-arm64`。只需上传一个文件。
+
+```sh
+scp dist/linux-amd64/es-dsl-profiler user@server:~/es-dsl-profiler
+```
+
+### 3. 在 Linux 服务器启动
+
+```sh
+cd ~
+chmod +x es-dsl-profiler
+./es-dsl-profiler
+```
+
+看到 `ES DSL Profiler  http://127.0.0.1:8765` 即表示已启动。若要退出 SSH 后继续运行，先按 Ctrl+C 停止前台进程，再在同一目录后台启动。
+
+```sh
+nohup ./es-dsl-profiler > profiler.log 2>&1 &
+echo $! > profiler.pid
+tail -n 20 profiler.log
+```
+
+可在服务器执行 `curl -fsS http://127.0.0.1:8765/ -o /dev/null && echo OK` 检查网页服务。需要停止上述后台进程时，在同一目录执行 `kill "$(cat profiler.pid)"`。
+
+### 4. 在自己的电脑上访问
+
+程序只监听服务器的 `127.0.0.1`。在自己的电脑上新开一个终端，建立 SSH 端口转发，无需对外开放 8765 端口。
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 user@server
+```
+
+保持终端打开，在浏览器访问 [http://127.0.0.1:8765](http://127.0.0.1:8765)。按 Ctrl+C 可关闭隧道。页面中的 ES 地址由 Linux 服务器访问，填写 `127.0.0.1:9200` 会连接服务器本机的 ES。
+
+### 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| `Exec format error` 或 `cannot execute binary file` | 在服务器运行 `file ~/es-dsl-profiler`，确认显示 ELF，且架构与 `uname -m` 一致。若显示 Mach-O，请重新上传 Linux 版本。 |
+| `Permission denied` | 执行 `chmod +x ~/es-dsl-profiler`，并确认文件所在目录允许执行程序。 |
+| `Address already in use` | 检查本机和服务器是否已有程序占用端口。可用 `./es-dsl-profiler -port 8766` 启动，并将 SSH 命令的两个端口及浏览器地址一起改为 8766。 |
+| 页面提示「无效主机」 | 程序会校验请求的主机和端口。请使用 `127.0.0.1` 访问，保持本地转发端口和服务器监听端口一致。 |
+
 ## 第一次看报告
 
 先用首页的模拟数据练习。时间范围筛选累计约 92.5 毫秒，占可估算查询开销的 66.1%。其中 logs 的 0 号分片有一条 74 毫秒的记录，准备匹配文档用了 68 毫秒。三个数分别代表跨分片累计、单条记录和记录内的一个步骤，不能相加。
