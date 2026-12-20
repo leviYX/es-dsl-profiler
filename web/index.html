@@ -134,7 +134,7 @@ summary:hover,.groupContent{background:#f3f8f9}
 <label id="secretLabel" hidden><span id="secretTitle"></span><input type="password" id="secret" autocomplete="off"></label>
 <button id="test">测试连接</button><p id="status" role="status"></p>
 <label>索引、别名或索引模式<input id="index" placeholder="例如 logs-*" spellcheck="false"></label>
-<small>查询只发送给指定的 ES。凭据不写入磁盘。Profile 会增加集群负载，请适当限制查询范围。</small></div>
+<small>分析服务器会接收查询和凭据，再连接指定的 ES。请使用服务器能访问的 ES 地址。Profile 会增加集群负载，请适当限制查询范围。</small></div>
 <label>搜索 DSL · JSON 请求体<textarea id="dsl" spellcheck="false"></textarea><small>自动加入 profile: true，保留原有查询参数。</small></label>
 </div></fieldset>
 <p id="error" role="alert"></p>

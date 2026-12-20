@@ -13,7 +13,7 @@ go build -o es-dsl-profiler .
 
 首页展示模拟数据。点击「连接集群并查询」，填写 ES 根地址及认证方式，输入索引、别名或模式（例如 logs-*）和 JSON 搜索请求体。支持匿名、Basic、encoded API Key。测试连接调用 GET /，需要相应监控权限，可直接执行查询。直接输入 IP:端口 默认使用 HTTP，无需证书。HTTP 会明文传输查询和凭据，请仅在可信网络使用。HTTPS 需显式输入 https://，保留证书校验，连接失败不会自动降级。仅连接可信集群，推荐具有目标索引 read 权限的只读账号。
 
-服务向指定 ES 发送一次 POST /{index}/_search，强制开启 profile，使用 filter_path 过滤文档内容。请求上限 4 MiB，ES 响应上限 32 MiB，客户端超时 90 秒。应用只监听本机，不保存连接凭据。Chrome 等浏览器可能提供自己的密码保存功能。避免将服务暴露到公网。Profile 有额外开销，建议先限定索引和时间范围。
+服务向指定 ES 发送一次 POST /{index}/_search，强制开启 profile，使用 filter_path 过滤文档内容。请求上限 4 MiB，ES 响应上限 32 MiB，客户端超时 90 秒。应用默认只监听本机，不保存连接凭据。Chrome 等浏览器可能提供自己的密码保存功能。避免将服务暴露到公网。Profile 有额外开销，建议先限定索引和时间范围。
 
 ## 从 Mac 部署到 Linux
 
@@ -47,27 +47,138 @@ file dist/linux-*/es-dsl-profiler
 scp dist/linux-amd64/es-dsl-profiler user@server:~/es-dsl-profiler
 ```
 
-### 3. 在 Linux 服务器启动
+### 3. 使用启动和停止脚本
+
+项目提供 `scripts/start.sh` 和 `scripts/stop.sh`。它们会管理后台进程、PID 文件和日志，不需要手动拼接 `nohup` 命令。脚本默认使用项目根目录下的 `es-dsl-profiler.pid` 和 `es-dsl-profiler.log`。
+
+在受控内网中允许匿名访问：
 
 ```sh
-cd ~
-chmod +x es-dsl-profiler
-./es-dsl-profiler
+chmod +x es-dsl-profiler scripts/start.sh scripts/stop.sh
+ES_DSL_ALLOW_ANONYMOUS=1 ES_DSL_HOST=0.0.0.0 ES_DSL_PORT=8765 ./scripts/start.sh
+./scripts/stop.sh
 ```
 
-看到 `ES DSL Profiler  http://127.0.0.1:8765` 即表示已启动。若要退出 SSH 后继续运行，先按 Ctrl+C 停止前台进程，再在同一目录后台启动。
+推荐使用网页登录密码。交互式启动时脚本会安全地询问密码：
 
 ```sh
-nohup ./es-dsl-profiler > profiler.log 2>&1 &
+ES_DSL_HOST=0.0.0.0 ES_DSL_PORT=8765 ./scripts/start.sh
+./scripts/stop.sh
+```
+
+非交互启动或部署脚本中通过环境变量提供密码：
+
+```sh
+export PROFILER_PASSWORD='请替换为独立的随机长密码'
+export ES_DSL_HOST=0.0.0.0
+export ES_DSL_PORT=8765
+./scripts/start.sh
+./scripts/stop.sh
+```
+
+常用环境变量如下。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `ES_DSL_HOST` | `0.0.0.0` | 监听 IP。指定内网 IP 可限制网卡。 |
+| `ES_DSL_PORT` | `8765` | Web 端口。 |
+| `PROFILER_PASSWORD` | 空 | 网页密码。为空时交互式启动会询问，非交互启动会失败。 |
+| `ES_DSL_USER` | `profiler` | 网页登录用户名。 |
+| `ES_DSL_ALLOW_ANONYMOUS` | `0` | 设为 `1` 允许匿名访问。 |
+| `ES_DSL_PID_FILE` | `es-dsl-profiler.pid` | PID 文件路径。 |
+| `ES_DSL_LOG_FILE` | `es-dsl-profiler.log` | 日志文件路径。 |
+| `ES_DSL_BINARY` | `es-dsl-profiler` | 可执行文件路径。 |
+| `ES_DSL_CA` | 空 | 连接 ES 时额外信任的 PEM CA。 |
+| `ES_DSL_PUBLIC_URL` | 空 | 域名或反向代理的外部地址。 |
+| `ES_DSL_TLS_CERT` / `ES_DSL_TLS_KEY` | 空 | 同时设置以启用 Web HTTPS。 |
+
+脚本也接受额外参数并传给程序，例如：
+
+```sh
+ES_DSL_HOST=0.0.0.0 ES_DSL_ALLOW_ANONYMOUS=1 ./scripts/start.sh -public-url http://profiler.example.com
+```
+
+### 4. 团队内网访问
+
+升级前请先停止旧进程。通过 `./es-dsl-profiler -h` 确认新版本支持 `-host`。在 Linux 的 Bash 中运行以下命令，输入独立的网页登录密码，输入时不会显示字符。
+
+```bash
+cd ~
+chmod +x es-dsl-profiler
+read -rsp '网页登录密码: ' PROFILER_PASSWORD
+echo
+export PROFILER_PASSWORD
+./es-dsl-profiler -host 0.0.0.0 -port 8765
+```
+
+在同一内网的浏览器打开 `http://服务器内网IP:8765/`，使用默认用户名 `profiler` 和上面设置的密码登录。网页内再单独填写 ES 认证信息。网页服务器需要能访问目标 ES。若只希望特定网卡接收请求，将 `0.0.0.0` 换成服务器实际拥有的内网 IP。
+
+| 配置 | 用途 |
+| --- | --- |
+| `-host` | 默认 `127.0.0.1`。可指定 IP 或可解析到本机的主机名。`0.0.0.0` 监听所有 IPv4 网卡。 |
+| `-port` | 默认 8765。更换后同步修改访问地址、防火墙和代理配置。 |
+| `-user` / `PROFILER_PASSWORD` | 网页 Basic 认证用户名和密码。密码通过环境变量传入，独立于 ES 账号。 |
+| `-tls-cert` / `-tls-key` | 同时指定网页证书链和私钥的 PEM 路径，使用 HTTPS 访问。连接 ES 的 CA 仍用 `-ca`。 |
+| `-public-url` | 额外信任的浏览器源地址，如 `https://profiler.example.com`，不含路径。通过域名、端口映射或反向代理访问时配置，代理须保留外部 Host 和 Origin。 |
+| `-allow-anonymous` | 显式允许匿名访问，和设置密码互斥。仅适用于受控网络或已有身份验证的代理。 |
+
+**团队部署建议使用 HTTPS。** HTTP 会明文传输网页登录密码、查询和 ES 凭据。请将访问来源限制在可信网段。任何可以使用页面的人都能让服务器向指定地址发送请求，应限制服务器的出站访问范围。非回环监听或指定 `-public-url` 时需要设置密码或显式启用匿名模式。
+
+若只需临时后台运行，先按 Ctrl+C 停止前台进程，再在已设置密码的同一终端执行以下命令。
+
+```sh
+nohup ./es-dsl-profiler -host 0.0.0.0 -port 8765 > profiler.log 2>&1 &
 echo $! > profiler.pid
+unset PROFILER_PASSWORD
 tail -n 20 profiler.log
 ```
 
-可在服务器执行 `curl -fsS http://127.0.0.1:8765/ -o /dev/null && echo OK` 检查网页服务。需要停止上述后台进程时，在同一目录执行 `kill "$(cat profiler.pid)"`。
+需要停止时，在同一目录执行 `kill "$(cat profiler.pid)"`。可用 `ss -lnt | grep ':8765'` 检查监听地址。用 `curl -u profiler http://服务器内网IP:8765/ -o /dev/null -w '%{http_code}\n'` 检查登录，输入密码后应返回 200。
 
-### 4. 在自己的电脑上访问
+### 5. 长期运行与开机自启（systemd）
 
-程序只监听服务器的 `127.0.0.1`。在自己的电脑上新开一个终端，建立 SSH 端口转发，无需对外开放 8765 端口。
+在使用 systemd 的 Linux 服务器上，将程序安装到固定路径。先停止手动启动的进程，避免端口冲突。
+
+```sh
+sudo install -m 0755 ./es-dsl-profiler /usr/local/bin/es-dsl-profiler
+sudo touch /etc/es-dsl-profiler.env
+sudo chmod 0600 /etc/es-dsl-profiler.env
+sudoedit /etc/es-dsl-profiler.env
+```
+
+写入一行 `PROFILER_PASSWORD=替换为独立的随机长密码`。将以下配置保存为 `/etc/systemd/system/es-dsl-profiler.service`。
+
+```ini
+[Unit]
+Description=ES DSL Profiler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/es-dsl-profiler.env
+ExecStart=/usr/local/bin/es-dsl-profiler -host 0.0.0.0 -port 8765
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now es-dsl-profiler
+sudo systemctl status es-dsl-profiler
+sudo journalctl -u es-dsl-profiler -n 30
+```
+
+修改服务文件后先执行 `sudo systemctl daemon-reload`。更换二进制、修改密码或服务配置后执行 `sudo systemctl restart es-dsl-profiler`。
+
+### 6. 仅限个人使用的 SSH 隧道
+
+不需要团队共享时，在服务器运行 `./es-dsl-profiler`，默认只监听服务器的 `127.0.0.1`。在自己的电脑上新开一个终端，建立 SSH 端口转发，无需对外开放 8765 端口。
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 user@server
@@ -82,7 +193,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 user@server
 | `Exec format error` 或 `cannot execute binary file` | 在服务器运行 `file ~/es-dsl-profiler`，确认显示 ELF，且架构与 `uname -m` 一致。若显示 Mach-O，请重新上传 Linux 版本。 |
 | `Permission denied` | 执行 `chmod +x ~/es-dsl-profiler`，并确认文件所在目录允许执行程序。 |
 | `Address already in use` | 检查本机和服务器是否已有程序占用端口。可用 `./es-dsl-profiler -port 8766` 启动，并将 SSH 命令的两个端口及浏览器地址一起改为 8766。 |
-| 页面提示「无效主机」 | 程序会校验请求的主机和端口。请使用 `127.0.0.1` 访问，保持本地转发端口和服务器监听端口一致。 |
+| 页面提示「无效主机」 | 直接访问请使用监听的 IP 和端口。使用域名或代理时，检查 `-public-url` 和代理传递的 Host。 |
+| 内网连接超时或被拒绝 | 检查服务日志、监听地址、服务器防火墙及安全组。只向团队网段开放端口。 |
+| 网页返回 401 | 使用网页登录账号。若页面打开后测试 ES 连接返回 401，请检查 ES 凭据。 |
 
 ## 第一次看报告
 

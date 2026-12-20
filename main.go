@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"embed"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -82,14 +84,76 @@ func request(r *http.Request, in input) (*http.Request, error) {
 	return req, nil
 }
 
-func handler(host string, client *http.Client) http.Handler {
+type webConfig struct {
+	publicURL string
+	user      string
+	password  string
+	anonymous bool
+}
+
+func (cfg webConfig) validate(ip net.IP) error {
+	if cfg.publicURL != "" {
+		u, err := url.Parse(cfg.publicURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || cfg.publicURL != u.Scheme+"://"+u.Host {
+			return errors.New("-public-url 应为浏览器使用的完整源地址，例如 https://profiler.example.com")
+		}
+	}
+	if cfg.password != "" && (cfg.user == "" || strings.Contains(cfg.user, ":") || cfg.anonymous) {
+		return errors.New("请设置有效的 -user，且不要同时设置密码和 -allow-anonymous")
+	}
+	if (!ip.IsLoopback() || cfg.publicURL != "") && cfg.password == "" && !cfg.anonymous {
+		return errors.New("内网监听请先设置 PROFILER_PASSWORD 环境变量。仅在受控网络或已有访问控制时使用 -allow-anonymous")
+	}
+	return nil
+}
+
+// For wildcard binds, the accepted connection identifies the actual destination IP.
+// Never use a client-supplied Host or forwarded header as the sole trust boundary.
+func (cfg webConfig) origin(r *http.Request) string {
+	if _, authority, ok := strings.Cut(cfg.publicURL, "://"); ok && strings.EqualFold(r.Host, authority) {
+		return cfg.publicURL
+	}
+	local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if !ok {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = strings.Trim(r.Host, "[]")
+		port = "80"
+		if r.TLS != nil {
+			port = "443"
+		}
+	}
+	if port != strconv.Itoa(local.Port) {
+		return ""
+	}
+	if !local.IP.Equal(net.ParseIP(host)) && !(local.IP.IsLoopback() && strings.EqualFold(host, "localhost")) {
+		return ""
+	}
+	if r.TLS != nil {
+		return "https://" + r.Host
+	}
+	return "http://" + r.Host
+}
+
+func handler(cfg webConfig, client *http.Client) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-		if r.Host != host {
+		expected := cfg.origin(r)
+		if expected == "" {
 			http.Error(w, "无效主机", 403)
 			return
+		}
+		if cfg.password != "" {
+			user, password, ok := r.BasicAuth()
+			if !ok || subtle.ConstantTimeCompare([]byte(password), []byte(cfg.password)) != 1 || user != cfg.user {
+				w.Header().Set("WWW-Authenticate", `Basic realm="ES DSL Profiler", charset="UTF-8"`)
+				http.Error(w, "请使用分析工具的账号和密码登录", http.StatusUnauthorized)
+				return
+			}
 		}
 		switch r.URL.Path {
 		case "/", "/app.js", "/profile.js":
@@ -109,7 +173,7 @@ func handler(host string, client *http.Client) http.Handler {
 			return
 		}
 		origin := r.Header.Get("Origin")
-		if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || origin != "" && origin != "http://"+host {
+		if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || origin != "" && origin != expected {
 			http.Error(w, "拒绝跨站或非 JSON 请求", 403)
 			return
 		}
@@ -185,19 +249,56 @@ func newClient(ca string) (*http.Client, error) {
 }
 
 func main() {
-	port := flag.Int("port", 8765, "local HTTP port")
+	host := flag.String("host", "127.0.0.1", "listen IP or hostname (0.0.0.0 for all IPv4 interfaces)")
+	port := flag.Int("port", 8765, "web server port")
 	ca := flag.String("ca", "", "additional trusted ES CA (PEM)")
+	public := flag.String("public-url", "", "additional trusted browser origin for DNS or reverse proxy")
+	user := flag.String("user", "profiler", "web login username (password from PROFILER_PASSWORD)")
+	anonymous := flag.Bool("allow-anonymous", false, "allow shared access without web login on a trusted network")
+	cert := flag.String("tls-cert", "", "web server TLS certificate chain (PEM)")
+	key := flag.String("tls-key", "", "web server TLS private key (PEM)")
 	flag.Parse()
+	if *host == "" || *port < 0 || *port > 65535 || (*cert == "") != (*key == "") {
+		log.Fatal("请检查 -host、-port 和配对的 -tls-cert / -tls-key")
+	}
+	cfg := webConfig{publicURL: strings.TrimSuffix(*public, "/"), user: *user, password: os.Getenv("PROFILER_PASSWORD"), anonymous: *anonymous}
 	client, err := newClient(*ca)
 	if err != nil {
 		log.Fatal(err)
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	network := "tcp"
+	if net.ParseIP(*host).To4() != nil {
+		network = "tcp4"
+	}
+	ln, err := net.Listen(network, net.JoinHostPort(*host, strconv.Itoa(*port)))
 	if err != nil {
 		log.Fatal(err)
 	}
-	host := ln.Addr().String()
-	log.Printf("ES DSL Profiler  http://%s", host)
-	srv := http.Server{Handler: handler(host, client), ReadTimeout: 15 * time.Second, WriteTimeout: 105 * time.Second, IdleTimeout: 60 * time.Second}
+	addr := ln.Addr().(*net.TCPAddr)
+	if err := cfg.validate(addr.IP); err != nil {
+		ln.Close()
+		log.Fatal(err)
+	}
+	srv := http.Server{Handler: handler(cfg, client), ReadTimeout: 15 * time.Second, WriteTimeout: 105 * time.Second, IdleTimeout: 60 * time.Second}
+	scheme := "http"
+	if *cert != "" {
+		scheme = "https"
+	}
+	log.Printf("ES DSL Profiler  %s://%s", scheme, addr)
+	if addr.IP.IsUnspecified() {
+		log.Print("请使用服务器的实际 IP 访问。")
+	}
+	if cfg.publicURL != "" {
+		log.Printf("额外访问地址 %s", cfg.publicURL)
+	}
+	if !addr.IP.IsLoopback() && cfg.password == "" {
+		log.Print("警告：匿名访问已开启，请限制访问来源。")
+	}
+	if !addr.IP.IsLoopback() && *cert == "" {
+		log.Print("警告：HTTP 传输未加密，建议配置 TLS 或使用 HTTPS 反向代理。")
+	}
+	if *cert != "" {
+		log.Fatal(srv.ServeTLS(ln, *cert, *key))
+	}
 	log.Fatal(srv.Serve(ln))
 }
