@@ -46,13 +46,16 @@ const actions = new Map(Object.entries({
     function_score:'函数评分', script_score:'脚本评分', script:'脚本过滤',
     match_all:'匹配全部文档', match_none:'不匹配任何文档', knn:'向量近邻',
     rank_feature:'特征评分', distance_feature:'距离评分', span_term:'位置词项',
-    intervals:'区间匹配', more_like_this:'相似文本'
+    intervals:'区间匹配', more_like_this:'相似文本', constant_score:'固定分数过滤',
+    dis_max:'取最高匹配分数', boosting:'正负条件评分', nested:'嵌套文档',
+    has_child:'查找子文档', has_parent:'查找父文档', percolate:'反向查询匹配', pinned:'置顶文档'
 }));
 
 function clauses(body) {
     const result = [];
     const multi = new Set(['multi_match','combined_fields','query_string','simple_query_string','more_like_this']);
-    const special = new Set(['function_score','script_score','script','match_all','match_none']);
+    const special = new Set(['function_score','script_score','script','match_all','match_none',
+        'constant_score','dis_max','boosting','nested','has_child','has_parent','percolate','pinned']);
     const options = new Set(['boost','_name','distance','distance_type','validation_method','ignore_unmapped',
         'execution','type','relation','strategy','coerce','ignore_malformed','unit','optimize_bbox','format']);
     function visit(value, path) {
@@ -71,13 +74,17 @@ function clauses(body) {
                 visit(item, location);
                 continue;
             }
-            if (path.includes('.aggs.') || path.includes('.aggregations.')) continue;
             const clause = {path:location, item:{[type]:item}, type};
             if (special.has(type)) {
                 result.push(clause);
-                if (type.endsWith('_score')) {
-                    visit(item.query,location+'.query');
-                    visit(item.functions,location+'.functions');
+                if (['function_score','script_score','constant_score','nested','has_child','has_parent','percolate'].includes(type)) {
+                    if (type==='constant_score') visit(item.filter,location+'.filter');
+                    else visit(item.query,location+'.query');
+                    if (type==='function_score') for (const [i,fn] of (item.functions ?? []).entries()) visit(fn.filter,location+'.functions['+i+'].filter');
+                } else if (['dis_max','boosting'].includes(type)) {
+                    if (type==='dis_max') visit(item.queries,location+'.queries');
+                    else visit(item.positive,location+'.positive');
+                    if (type==='boosting') visit(item.negative,location+'.negative');
                 }
                 continue;
             }
@@ -94,7 +101,8 @@ function clauses(body) {
                 const field = f.replace(/\^[\d.e+-]+$/i,'');
                 const spec = item[field];
                 const value = spec?.value ?? spec?.query ?? spec ?? item.query;
-                result.push({...clause,field,value,boost:spec?.boost ?? item.boost});
+                const fieldBoost = f.match(/\^([\d.e+-]+)$/i);
+                result.push({...clause,field,value,boost:spec?.boost ?? (fieldBoost ? Number(fieldBoost[1]) : item.boost)});
             }
             if (type === 'knn') visit(item.filter,location+'.filter');
         }
@@ -118,14 +126,23 @@ function patternsFor(title, text) {
 }
 
 function resolve(candidates, group, title, description, children) {
-    const result = (matches, reason, field) => ({matches,reason,field});
+    const result = (matches, reason, field) => ({matches,reason,field,confidence:!matches.length?'unmapped':matches.length>1?'ambiguous':/查询值吻合|权重推测/.test(reason)?'strong':'probable'});
     if (group === '聚合') return result(candidates.filter(c=>c.name===description),'按聚合名匹配');
     if (!group.startsWith('查询 · ')) return result([], '此操作没有独立查询子句');
     const special = {FunctionScoreQuery:'function_score',ScriptScoreQuery:'script_score',ScriptQuery:'script',
-        MatchAllDocsQuery:'match_all',MatchNoDocsQuery:'match_none'}[title];
+        MatchAllDocsQuery:'match_all',MatchNoDocsQuery:'match_none',DisjunctionMaxQuery:'dis_max'}[title];
     if (special) {
         const matches = candidates.filter(c=>c.type===special);
-        return result(matches,matches.length ? '按执行节点类型推测' : '此节点可能由查询改写生成');
+        if (matches.length) return result(matches,'按执行节点类型推测');
+    }
+    if (title==='ToParentBlockJoinQuery' || title==='ToChildBlockJoinQuery') {
+        const types=title==='ToChildBlockJoinQuery' ? ['has_parent'] : ['nested','has_child'];
+        const matches=candidates.filter(c=>types.includes(c.type));
+        if (matches.length) return result(matches,'Lucene block-join 查询对应嵌套或 parent/child DSL');
+    }
+    if (title==='ConstantScoreQuery') {
+        const matches=candidates.filter(c=>c.type==='constant_score');
+        if (matches.length) return result(matches,'DSL 使用固定分数过滤');
     }
     // A wrapper can cover several fields of the same multi_match clause.
     if (children.length) {
@@ -160,8 +177,8 @@ function resolve(candidates, group, title, description, children) {
         if (text.endsWith('*')) return mode === 'phrase_prefix' || mode === 'bool_prefix';
         return true;
     });
-    if (!matches.length) matches=byField;
     let reason = '按字段与执行描述推测';
+    if (!matches.length) return result([], '字段相同，但执行类型与 DSL 条件不符', field);
     const exact = matches.filter(c=>c.type==='term' && String(c.value)===text ||
         c.type==='prefix' && c.value+'*'===text || c.type==='wildcard' && c.value===text ||
         c.type==='match_phrase' && text.replace(/~\d+$/,'')==='"'+c.value+'"');
@@ -209,7 +226,7 @@ function analyze(body, response) {
             const suffix = (dfs ? ' · kNN ' : ' · ') + (i + 1);
             for (const q of entry.query ?? []) add(q, shard, '查询' + suffix);
             for (const c of entry.collector ?? []) add(c, shard, '收集器' + suffix);
-            if (entry.rewrite_time > 0) add({time_in_nanos: entry.rewrite_time}, shard, (dfs ? '向量搜索' : '查询改写') + suffix);
+            if (entry.rewrite_time > 0) add({type: dfs ? '向量搜索' : '查询改写', time_in_nanos: entry.rewrite_time}, shard, (dfs ? '向量搜索' : '查询改写') + suffix);
         }
         (s.searches ?? []).forEach((entry,i) => search(entry,i));
         (s.dfs?.knn ?? []).forEach((entry,i) => search(entry,i,true));
@@ -237,12 +254,17 @@ function phaseTotals(rows) {
     return [...totals.values()].sort((a,b)=>b.time-a.time);
 }
 
+function rewriteTotals(rows) {
+    const entries = rows.filter(r=>r.group.startsWith('查询改写 · ') && r.title==='查询改写');
+    return {time:entries.reduce((sum,r)=>sum+r.total,0),count:entries.length,entries};
+}
+
 function queryGroups(rows) {
     const groups = new Map();
     for (const r of rows) {
         if (!r.group.startsWith('查询 · ') || r.self == null || !r.self) continue;
         const c = r.matches.length === 1 ? r.matches[0] : null;
-        const kind = c ? '推测对应' : r.hasChildren ? '组合操作' : r.matches.length ? '多个候选' : '仅执行节点';
+        const kind = c ? (r.confidence==='strong'?'高匹配':'可能对应') : r.hasChildren ? '组合操作' : r.matches.length ? '多个候选' : '仅执行节点';
         const key = JSON.stringify([kind,c?.path,r.field,c ? null : r.title,c ? null : r.description]);
         if (!groups.has(key)) groups.set(key,{kind,time:0,peak:r,nodes:[]});
         const g = groups.get(key);
@@ -253,4 +275,4 @@ function queryGroups(rows) {
     return [...groups.values()].sort((a,b)=>b.time-a.time);
 }
 
-if (typeof module !== 'undefined') module.exports = { analyze, queryGroups, phaseTotals };
+if (typeof module !== 'undefined') module.exports = { analyze, queryGroups, phaseTotals, rewriteTotals };

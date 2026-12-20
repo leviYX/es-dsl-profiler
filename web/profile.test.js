@@ -49,7 +49,7 @@ test('recognizes the numeric range wrapper returned by ES 8.16', () => {
     assert.equal(rows[0].matches[0].path,'.query.range');
 });
 
-const {queryGroups,phaseTotals} = require('./profile');
+const {queryGroups,phaseTotals,rewriteTotals} = require('./profile');
 function queryRows(body,query) {
     return analyze({query:body},{shards:[{searches:[{query}]}]}).rows;
 }
@@ -86,4 +86,51 @@ test('propagates a common multi_match path across fields and preserves wrapper s
     assert.equal(rows[0].matches[0].path,'.query.multi_match');
     assert.equal(rows[0].field,undefined);
     assert.deepEqual(queryGroups(rows).map(g=>g.time),[5,5,2]);
+});
+
+test('does not fall back to a same-field clause of the wrong operation',()=>{
+    const rows=queryRows({match_phrase:{name:'the expected phrase'}},[
+        {type:'TermQuery',description:'name:unrelated',time_in_nanos:100}
+    ]);
+    assert.deepEqual(rows[0].matches,[]);
+    assert.match(rows[0].reason,/类型/);
+    assert.equal(queryGroups(rows)[0].kind,'仅执行节点');
+});
+
+test('keeps search rewrite time separate from DSL clause totals',()=>{
+    const {rows}=analyze({query:{prefix:{name:'abc'}}},{profile:{shards:[
+        {searches:[{query:[{type:'PrefixQuery',description:'name:abc*',time_in_nanos:100}],rewrite_time:40}]},
+        {searches:[{query:[{type:'PrefixQuery',description:'name:abc*',time_in_nanos:200}],rewrite_time:60}]}
+    ]}});
+    const rewrites=rewriteTotals(rows);
+    assert.equal(rewrites.time,100);
+    assert.equal(rewrites.count,2);
+    assert.equal(queryGroups(rows).reduce((n,g)=>n+g.time,0),300);
+});
+
+test('uses per-field boosts to distinguish multi_match expansions',()=>{
+    const rows=queryRows({multi_match:{fields:['name^14','name^8'],query:'foo bar'}},[
+        {type:'BoostQuery',description:'(name:foo)^14.0',time_in_nanos:10},
+        {type:'BoostQuery',description:'(name:bar)^8.0',time_in_nanos:10}
+    ]);
+    assert.deepEqual(rows.map(r=>r.matches[0].boost),[14,8]);
+});
+
+test('retains function_score filters and aggregation filter clauses',()=>{
+    const dsl={query:{function_score:{query:{match_all:{}},functions:[{filter:{term:{kind:'pinned'}},weight:2}]}},
+        aggs:{filtered:{filter:{term:{visibility:'public'}},aggs:{count:{value_count:{field:'id'}}}}}};
+    const rows=queryRows(dsl,[{type:'TermQuery',description:'kind:pinned',time_in_nanos:10}]);
+    assert.equal(rows[0].matches[0].path,'.query.query.function_score.functions[0].filter.term');
+    const candidates=require('./profile').analyze(dsl,{shards:[{searches:[{query:[{type:'TermQuery',description:'visibility:public',time_in_nanos:10}]}]}]}).rows;
+    assert.equal(candidates[0].matches[0].path,'.aggs.filtered.filter.term');
+});
+
+test('attributes nested joins and dis_max wrappers by DSL type',()=>{
+    const rows=queryRows({bool:{must:[{nested:{path:'items',query:{term:{'items.id':'1'}}}},
+        {dis_max:{queries:[{term:{name:'a'}},{prefix:{name:'ab'}}]}}]}},[
+        {type:'ToParentBlockJoinQuery',time_in_nanos:30},
+        {type:'DisjunctionMaxQuery',time_in_nanos:30}
+    ]);
+    assert.equal(rows[0].matches[0].type,'nested');
+    assert.equal(rows[1].matches[0].type,'dis_max');
 });
