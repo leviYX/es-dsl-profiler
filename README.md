@@ -1,6 +1,6 @@
 # ES DSL Profiler
 
-单机版 Elasticsearch 慢查询分析器。Go 标准库提供本地服务和 ES 客户端，原生 JavaScript 在浏览器中分析计时树。运行时只需一个可执行文件。
+单机版 Elasticsearch 慢查询分析器。Go 标准库提供本地服务和 ES 客户端，原生 JavaScript 在浏览器中分析计时树。运行时只需一个可执行文件。基于es profile原理开发
 
 ## 启动
 
